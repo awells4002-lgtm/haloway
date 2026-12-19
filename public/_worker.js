@@ -2,10 +2,9 @@
 
 const UA = "Haloway/1.0 (https://haloway-d6u.pages.dev)";
 const PHOTON_HOSTS = ["https://photon.komoot.io", "https://photon.lonvia.de"];
-const OVERPASS_HOSTS = [
+export const OVERPASS_HOSTS = [
   "https://lz4.overpass-api.de",
   "https://overpass-api.de",
-  "https://overpass.osm.ch",
   "https://overpass.private.coffee",
   "https://overpass.kumi.systems",
 ];
@@ -634,6 +633,7 @@ async function overpassProxy(request, query, ctx) {
   });
 
   const winner = new AbortController();
+  let emptyFallback = null;
   const attempts = OVERPASS_HOSTS.map(async (host) => {
     const r = await forward(host + "/api/interpreter", "POST", headers, body, 20000, winner.signal);
     if (isRedirect(r.status)) throw new Error("redirect");
@@ -641,8 +641,15 @@ async function overpassProxy(request, query, ctx) {
     if (payload.error || !r.ok || !payload.parsed || typeof payload.parsed !== "object" || Array.isArray(payload.parsed)) {
       throw new Error("bad response " + r.status);
     }
-    winner.abort();
-    return { host, text: payload.text };
+    if (!Array.isArray(payload.parsed.elements)) {
+      throw new Error("bad response " + r.status);
+    }
+    if (payload.parsed.elements.length > 0) {
+      winner.abort();
+      return { host, text: payload.text };
+    }
+    if (!emptyFallback) emptyFallback = { host, text: payload.text };
+    throw new Error("empty");
   });
 
   try {
@@ -651,6 +658,13 @@ async function overpassProxy(request, query, ctx) {
     await storeCache(cacheKey, response, ctx);
     return response;
   } catch {
+    if (emptyFallback) {
+      const response = jsonResponse(emptyFallback.text, 200, {
+        "X-Haloway-Upstream": new URL(emptyFallback.host).hostname,
+      });
+      await storeCache(cacheKey, response, ctx);
+      return response;
+    }
     return jsonError(502, "All Overpass mirrors failed");
   }
 }
