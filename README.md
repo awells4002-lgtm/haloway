@@ -128,15 +128,15 @@ The Web Beta is gated behind `/waitlist`. Production waitlist storage uses Cloud
 | Binding / secret | Required | Purpose |
 | --- | --- | --- |
 | `WAITLIST_DB` | Yes | D1 database binding for `waitlist_signups` |
-| `WAITLIST_COOKIE_SECRET` | Optional | HMAC-SHA256 secret for the `haloway_beta_access` cookie |
+| `WAITLIST_COOKIE_SECRET` | Yes | HMAC-SHA256 secret for the `haloway_beta_access` cookie |
 
 1. Create the database: `npx wrangler d1 create haloway-waitlist`
 2. Apply `migrations/0001_waitlist.sql`
 3. In the Pages project, add a D1 binding named **`WAITLIST_DB`**
-4. Optionally set **`WAITLIST_COOKIE_SECRET`**
+4. Set **`WAITLIST_COOKIE_SECRET`** (Pages → Settings → Variables and Secrets)
 5. Redeploy `dist/` so `_worker.js` can read the binding
 
-Local `npm run dev` and `npm run preview` use an in-memory waitlist store, so the signup flow works without D1.
+Production fails closed with `503` if `WAITLIST_DB` or `WAITLIST_COOKIE_SECRET` is missing. Local `npm run dev` and `npm run preview` use an in-memory waitlist store and a local cookie secret, so the signup flow works without D1.
 
 ## Roadmap
 

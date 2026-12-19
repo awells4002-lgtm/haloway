@@ -10,9 +10,10 @@ type WaitlistStatus = {
 
 type SignupResponse = {
   ok: true
-  alreadyJoined: boolean
-  referralCode: string
-  favoriteStop: FavoriteStop | null
+  unlocked?: boolean
+  alreadyJoined?: boolean
+  referralCode?: string
+  favoriteStop?: FavoriteStop | null
 }
 
 const STOP_CHIPS: Array<{ id: FavoriteStop; label: string }> = [
@@ -31,10 +32,11 @@ export function WaitlistPage() {
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [alreadyJoined, setAlreadyJoined] = useState(false)
+  const [unlocked, setUnlocked] = useState(false)
   const [referralCode, setReferralCode] = useState<string | null>(null)
   const [favoriteStop, setFavoriteStop] = useState<FavoriteStop | null>(null)
   const [copied, setCopied] = useState(false)
-  const unlocked = Boolean(referralCode)
+  const memberSession = Boolean(referralCode)
 
   const inviteUrl = useMemo(() => {
     if (!referralCode) return ''
@@ -53,7 +55,9 @@ export function WaitlistPage() {
       .then(async (response) => {
         if (!response.ok) return
         const payload = (await response.json()) as WaitlistStatus
-        if (!payload.unlocked || !payload.referralCode) return
+        if (!payload.unlocked) return
+        setUnlocked(true)
+        if (!payload.referralCode) return
         setReferralCode(payload.referralCode)
         setFavoriteStop(payload.favoriteStop ?? null)
         setAlreadyJoined(true)
@@ -78,9 +82,10 @@ export function WaitlistPage() {
         setError(payload.error || 'Unable to join the waitlist right now.')
         return
       }
-      setAlreadyJoined(payload.alreadyJoined)
-      setReferralCode(payload.referralCode)
-      setFavoriteStop(payload.favoriteStop)
+      setUnlocked(true)
+      setAlreadyJoined(Boolean(payload.alreadyJoined))
+      setReferralCode(payload.referralCode ?? null)
+      setFavoriteStop(payload.favoriteStop ?? null)
     } catch {
       setError('Unable to join the waitlist right now.')
     } finally {
@@ -182,30 +187,34 @@ export function WaitlistPage() {
               Web Beta is for testing and preview only—always follow posted traffic laws and signs; location and route
               data may not be accurate.
             </p>
-            <p className="waitlist-stop-label">Go-to route stop?</p>
-            <div className="waitlist-chips" role="group" aria-label="Go-to route stop">
-              {STOP_CHIPS.map((chip) => (
-                <button
-                  key={chip.id}
-                  type="button"
-                  className={`waitlist-chip ${favoriteStop === chip.id ? 'selected' : ''}`}
-                  data-testid={`stop-${chip.id}`}
-                  aria-pressed={favoriteStop === chip.id}
-                  onClick={() => void savePreference(chip.id)}
-                >
-                  {chip.label}
-                </button>
-              ))}
-            </div>
-            <div className="waitlist-referral">
-              <p className="waitlist-stop-label">Move up the waitlist</p>
-              <div className="waitlist-referral-row">
-                <code data-testid="referral-link">{inviteUrl}</code>
-                <button type="button" className="waitlist-copy" data-testid="copy-referral" onClick={() => void shareInvite()}>
-                  Share / Copy
-                </button>
-              </div>
-            </div>
+            {memberSession && (
+              <>
+                <p className="waitlist-stop-label">Go-to route stop?</p>
+                <div className="waitlist-chips" role="group" aria-label="Go-to route stop">
+                  {STOP_CHIPS.map((chip) => (
+                    <button
+                      key={chip.id}
+                      type="button"
+                      className={`waitlist-chip ${favoriteStop === chip.id ? 'selected' : ''}`}
+                      data-testid={`stop-${chip.id}`}
+                      aria-pressed={favoriteStop === chip.id}
+                      onClick={() => void savePreference(chip.id)}
+                    >
+                      {chip.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="waitlist-referral">
+                  <p className="waitlist-stop-label">Move up the waitlist</p>
+                  <div className="waitlist-referral-row">
+                    <code data-testid="referral-link">{inviteUrl}</code>
+                    <button type="button" className="waitlist-copy" data-testid="copy-referral" onClick={() => void shareInvite()}>
+                      Share / Copy
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
           </div>
         )}
       </section>

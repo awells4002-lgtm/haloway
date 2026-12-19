@@ -1,13 +1,13 @@
 -- Haloway waitlist schema for Cloudflare D1.
 --
 -- Binding name (required in production): WAITLIST_DB
--- Optional cookie-signing secret: WAITLIST_COOKIE_SECRET
+-- Required cookie-signing secret: WAITLIST_COOKIE_SECRET
 --
 -- Create and bind:
 --   npx wrangler d1 create haloway-waitlist
 --   Dashboard: Pages project → Settings → Bindings → D1 database
 --     Variable name: WAITLIST_DB
---   Optional secret: WAITLIST_COOKIE_SECRET (Pages → Settings → Variables and Secrets)
+--   Required secret: WAITLIST_COOKIE_SECRET (Pages → Settings → Variables and Secrets)
 --
 -- Apply this migration:
 --   npx wrangler d1 execute haloway-waitlist --remote --file=./migrations/0001_waitlist.sql

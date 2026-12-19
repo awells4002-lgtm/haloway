@@ -812,6 +812,7 @@ html.waitlist-mode #root {
   line-height: 1.15;
   font-weight: 700;
   color: #ffffff;
+  text-wrap: balance;
 }
 
 .waitlist-subcopy {

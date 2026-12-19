@@ -54,7 +54,7 @@ export function isValidWaitlistEmail(value: unknown): boolean
 export function verifyBetaAccessCookie(
   request: Request,
   env?: { WAITLIST_COOKIE_SECRET?: string },
-): Promise<{ referralCode: string; issuedAt: number } | null>
+): Promise<{ scope: 'member' | 'demo'; referralCode?: string; issuedAt: number } | null>
 
 export function validateApiRequest(
   method: string,
@@ -81,6 +81,7 @@ declare const worker: {
       ASSETS: { fetch: (request: Request) => Promise<Response> }
       WAITLIST_DB?: ReturnType<typeof createMemoryWaitlistDb>
       WAITLIST_COOKIE_SECRET?: string
+      WAITLIST_ALLOW_MEMORY?: boolean | string
     },
     ctx?: { waitUntil?: (promise: Promise<unknown>) => void },
   ): Promise<Response>

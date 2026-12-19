@@ -81,7 +81,8 @@ const OVERPASS_EXACT_FILTERS = new Set([
 ]);
 
 const rateBuckets = new Map();
-const waitlistRateBuckets = new Map();
+const waitlistPostRateBuckets = new Map();
+const waitlistStatusRateBuckets = new Map();
 
 export const WAITLIST_LIMITS = {
   bodyBytes: 2048,
@@ -101,12 +102,14 @@ const memoryWaitlistDb = createMemoryWaitlistDb();
 
 export function resetRateLimitForTests() {
   rateBuckets.clear();
-  waitlistRateBuckets.clear();
+  waitlistPostRateBuckets.clear();
+  waitlistStatusRateBuckets.clear();
 }
 
 export function resetWaitlistForTests() {
   memoryWaitlistDb.reset();
-  waitlistRateBuckets.clear();
+  waitlistPostRateBuckets.clear();
+  waitlistStatusRateBuckets.clear();
 }
 
 export function createMemoryWaitlistDb() {
@@ -813,29 +816,41 @@ function waitlistError(status, error, extra) {
   return waitlistJson({ error }, status, extra);
 }
 
-function waitlistDb(env) {
-  if (env && env.WAITLIST_DB && typeof env.WAITLIST_DB.prepare === "function") return env.WAITLIST_DB;
-  return memoryWaitlistDb;
+function allowMemoryWaitlist(env) {
+  return Boolean(env && (env.WAITLIST_ALLOW_MEMORY === true || env.WAITLIST_ALLOW_MEMORY === "1"));
 }
 
-function checkWaitlistRateLimit(ip) {
+function waitlistDb(env) {
+  if (env && env.WAITLIST_DB && typeof env.WAITLIST_DB.prepare === "function") return env.WAITLIST_DB;
+  if (allowMemoryWaitlist(env)) return memoryWaitlistDb;
+  return null;
+}
+
+function checkWaitlistRateLimit(ip, kind) {
   const now = Date.now();
-  const key = ip || "unknown";
-  let bucket = waitlistRateBuckets.get(key);
+  const buckets = kind === "status" ? waitlistStatusRateBuckets : waitlistPostRateBuckets;
+  const key = `${ip || "unknown"}:${kind}`;
+  let bucket = buckets.get(key);
   if (!bucket || now - bucket.start >= WAITLIST_LIMITS.rateWindowMs) {
     bucket = { start: now, count: 0 };
-    waitlistRateBuckets.set(key, bucket);
+    buckets.set(key, bucket);
   }
   bucket.count += 1;
-  if (waitlistRateBuckets.size > 5000) {
-    for (const [entryKey, entry] of waitlistRateBuckets) {
-      if (now - entry.start >= WAITLIST_LIMITS.rateWindowMs) waitlistRateBuckets.delete(entryKey);
+  if (buckets.size > 5000) {
+    for (const [entryKey, entry] of buckets) {
+      if (now - entry.start >= WAITLIST_LIMITS.rateWindowMs) buckets.delete(entryKey);
     }
   }
   if (bucket.count > WAITLIST_LIMITS.rateLimit) {
     return Math.max(1, Math.ceil((bucket.start + WAITLIST_LIMITS.rateWindowMs - now) / 1000));
   }
   return 0;
+}
+
+function waitlistConfigError(env) {
+  if (!cookieSecret(env)) return waitlistError(503, "Waitlist unavailable");
+  if (!waitlistDb(env)) return waitlistError(503, "Waitlist unavailable");
+  return null;
 }
 
 function normalizeEmail(value) {
@@ -897,11 +912,22 @@ function cookieSecret(env) {
   return secret || "";
 }
 
-async function issueBetaCookie(referralCode, env, requestUrl) {
-  const issuedAt = Math.floor(Date.now() / 1000);
-  const payload = `${referralCode}.${issuedAt}`;
+function isLocalHttpHost(hostname) {
+  return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "[::1]";
+}
+
+function shouldSecureCookie(requestUrl) {
+  if (requestUrl.protocol === "https:") return true;
+  return !isLocalHttpHost(requestUrl.hostname);
+}
+
+async function issueBetaCookie(session, env, requestUrl) {
   const secret = cookieSecret(env);
-  const token = secret ? `s1.${payload}.${await hmacSha256(secret, payload)}` : `u1.${payload}`;
+  if (!secret) throw new Error("WAITLIST_COOKIE_SECRET is required");
+  const issuedAt = Math.floor(Date.now() / 1000);
+  const payload =
+    session.scope === "demo" ? `d.demo.${issuedAt}` : `m.${session.referralCode}.${issuedAt}`;
+  const token = `s1.${payload}.${await hmacSha256(secret, payload)}`;
   const parts = [
     `${WAITLIST_LIMITS.cookieName}=${token}`,
     "HttpOnly",
@@ -909,7 +935,7 @@ async function issueBetaCookie(referralCode, env, requestUrl) {
     "Path=/",
     `Max-Age=${WAITLIST_LIMITS.cookieMaxAge}`,
   ];
-  if (requestUrl.protocol === "https:") parts.push("Secure");
+  if (shouldSecureCookie(requestUrl)) parts.push("Secure");
   return parts.join("; ");
 }
 
@@ -929,25 +955,26 @@ export async function verifyBetaAccessCookie(request, env) {
   const token = readCookie(request, WAITLIST_LIMITS.cookieName);
   if (!token) return null;
   const secret = cookieSecret(env);
+  if (!secret) return null;
   const now = Math.floor(Date.now() / 1000);
 
-  if (secret) {
-    const match = token.match(/^s1\.([A-Za-z0-9]{6,16})\.(\d+)\.([A-Za-z0-9_-]+)$/);
-    if (!match) return null;
-    const [, referralCode, issuedRaw, signature] = match;
+  const member = token.match(/^s1\.m\.([A-Za-z0-9]{6,16})\.(\d+)\.([A-Za-z0-9_-]+)$/);
+  if (member) {
+    const [, referralCode, issuedRaw, signature] = member;
     const issuedAt = Number(issuedRaw);
     if (!Number.isInteger(issuedAt) || issuedAt > now + 300 || now - issuedAt > WAITLIST_LIMITS.cookieMaxAge) return null;
-    const expected = await hmacSha256(secret, `${referralCode}.${issuedAt}`);
+    const expected = await hmacSha256(secret, `m.${referralCode}.${issuedAt}`);
     if (!timingSafeEqual(signature, expected)) return null;
-    return { referralCode, issuedAt };
+    return { scope: "member", referralCode, issuedAt };
   }
 
-  const unsigned = token.match(/^u1\.([A-Za-z0-9]{6,16})\.(\d+)$/);
-  if (!unsigned) return null;
-  const referralCode = unsigned[1];
-  const issuedAt = Number(unsigned[2]);
+  const demo = token.match(/^s1\.d\.demo\.(\d+)\.([A-Za-z0-9_-]+)$/);
+  if (!demo) return null;
+  const issuedAt = Number(demo[1]);
   if (!Number.isInteger(issuedAt) || issuedAt > now + 300 || now - issuedAt > WAITLIST_LIMITS.cookieMaxAge) return null;
-  return { referralCode, issuedAt };
+  const expected = await hmacSha256(secret, `d.demo.${issuedAt}`);
+  if (!timingSafeEqual(demo[2], expected)) return null;
+  return { scope: "demo", issuedAt };
 }
 
 async function parseJsonBody(request, maxBytes) {
@@ -1004,12 +1031,34 @@ async function insertSignup(db, { email, referredBy }) {
       const message = error instanceof Error ? error.message : String(error);
       if (/UNIQUE constraint failed: waitlist_signups.email/i.test(message)) {
         const existing = await lookupSignupByEmail(db, email);
-        if (existing) return { alreadyJoined: true, referralCode: existing.referral_code, favoriteStop: existing.favorite_stop ?? null };
+        if (existing) return { duplicate: true, existing };
       }
       if (!/UNIQUE constraint failed: waitlist_signups.referral_code/i.test(message)) throw error;
     }
   }
   throw new Error("Unable to allocate referral code");
+}
+
+async function duplicateSignupResponse(request, env, url, existing) {
+  const session = await verifyBetaAccessCookie(request, env);
+  if (session && session.scope === "member" && session.referralCode === existing.referral_code) {
+    return waitlistJson(
+      {
+        ok: true,
+        unlocked: true,
+        alreadyJoined: true,
+        referralCode: existing.referral_code,
+        favoriteStop: existing.favorite_stop ?? null,
+      },
+      200,
+      { "Set-Cookie": await issueBetaCookie({ scope: "member", referralCode: existing.referral_code }, env, url) },
+    );
+  }
+  return waitlistJson(
+    { ok: true, unlocked: true },
+    200,
+    { "Set-Cookie": await issueBetaCookie({ scope: "demo" }, env, url) },
+  );
 }
 
 async function handleWaitlistSignup(request, env, url) {
@@ -1021,44 +1070,22 @@ async function handleWaitlistSignup(request, env, url) {
 
   const db = waitlistDb(env);
   const existing = await lookupSignupByEmail(db, email);
-
-  if (existing) {
-    return waitlistJson(
-      {
-        ok: true,
-        alreadyJoined: true,
-        referralCode: existing.referral_code,
-        favoriteStop: existing.favorite_stop ?? null,
-      },
-      200,
-      { "Set-Cookie": await issueBetaCookie(existing.referral_code, env, url) },
-    );
-  }
+  if (existing) return duplicateSignupResponse(request, env, url, existing);
 
   const referredBy = await resolveReferredBy(db, parsed.value.ref || url.searchParams.get("ref"), email);
   const inserted = await insertSignup(db, { email, referredBy });
-  if (inserted.alreadyJoined) {
-    return waitlistJson(
-      {
-        ok: true,
-        alreadyJoined: true,
-        referralCode: inserted.referralCode,
-        favoriteStop: inserted.favoriteStop,
-      },
-      200,
-      { "Set-Cookie": await issueBetaCookie(inserted.referralCode, env, url) },
-    );
-  }
+  if (inserted.duplicate) return duplicateSignupResponse(request, env, url, inserted.existing);
 
   return waitlistJson(
     {
       ok: true,
+      unlocked: true,
       alreadyJoined: false,
       referralCode: inserted.referralCode,
       favoriteStop: null,
     },
-    201,
-    { "Set-Cookie": await issueBetaCookie(inserted.referralCode, env, url) },
+    200,
+    { "Set-Cookie": await issueBetaCookie({ scope: "member", referralCode: inserted.referralCode }, env, url) },
   );
 }
 
@@ -1068,6 +1095,7 @@ async function handleWaitlistPreference(request, env) {
   }
   const session = await verifyBetaAccessCookie(request, env);
   if (!session) return waitlistError(401, "Waitlist unlock required");
+  if (session.scope !== "member" || !session.referralCode) return waitlistError(403, "Member session required");
   const parsed = await parseJsonBody(request, WAITLIST_LIMITS.preferenceBodyBytes);
   if (parsed.error) return parsed.error;
   const favoriteStop = parsed.value.favoriteStop;
@@ -1088,6 +1116,9 @@ async function handleWaitlistStatus(request, env) {
   if (request.method !== "GET") return waitlistError(405, "Method not allowed", { Allow: "GET" });
   const session = await verifyBetaAccessCookie(request, env);
   if (!session) return waitlistJson({ unlocked: false }, 200);
+  if (session.scope !== "member" || !session.referralCode) {
+    return waitlistJson({ unlocked: true }, 200);
+  }
   const db = waitlistDb(env);
   const existing = await lookupSignupByCode(db, session.referralCode);
   return waitlistJson(
@@ -1101,7 +1132,10 @@ async function handleWaitlistStatus(request, env) {
 }
 
 async function handleWaitlistApi(request, env, url) {
-  const retryAfter = checkWaitlistRateLimit(clientIp(request));
+  const configError = waitlistConfigError(env);
+  if (configError) return configError;
+  const kind = url.pathname === "/api/waitlist/status" ? "status" : "post";
+  const retryAfter = checkWaitlistRateLimit(clientIp(request), kind);
   if (retryAfter) {
     return waitlistError(429, "Too many requests", { "Retry-After": String(retryAfter) });
   }
@@ -1129,14 +1163,20 @@ function waitlistRedirect(url) {
   return new Response(null, { status: 302, headers });
 }
 
-function isDemoPath(pathname) {
-  return pathname === "/" || pathname === "/demo" || pathname === "/demo/";
+function isPublicSpaPath(pathname) {
+  return pathname === "/waitlist" || pathname === "/waitlist/" || pathname === "/privacy" || pathname === "/privacy/";
+}
+
+function isStaticAssetPath(pathname) {
+  if (pathname.startsWith("/assets/")) return true;
+  if (pathname === "/index.html") return false;
+  return pathname.includes(".");
 }
 
 function isSpaPath(pathname) {
-  if (isDemoPath(pathname)) return true;
-  if (pathname === "/waitlist" || pathname === "/waitlist/" || pathname === "/privacy" || pathname === "/privacy/") return true;
-  return !pathname.includes(".") && !pathname.startsWith("/api/");
+  if (pathname === "/index.html") return true;
+  if (isPublicSpaPath(pathname)) return true;
+  return !isStaticAssetPath(pathname) && !pathname.startsWith("/api/");
 }
 
 async function serveSpaIndex(request, env) {
@@ -1151,13 +1191,13 @@ async function handlePageRequest(request, env, url) {
     return jsonError(500, "Static assets unavailable");
   }
 
-  if (isDemoPath(url.pathname)) {
-    const session = await verifyBetaAccessCookie(request, env);
-    if (!session) return waitlistRedirect(url);
+  if (isPublicSpaPath(url.pathname) && (request.method === "GET" || request.method === "HEAD")) {
     return serveSpaIndex(request, env);
   }
 
   if (isSpaPath(url.pathname) && (request.method === "GET" || request.method === "HEAD")) {
+    const session = await verifyBetaAccessCookie(request, env);
+    if (!session) return waitlistRedirect(url);
     return serveSpaIndex(request, env);
   }
 

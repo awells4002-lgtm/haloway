@@ -11,12 +11,14 @@ import pagesWorker, {
 } from './public/_worker.js'
 
 const localWaitlistDb = createMemoryWaitlistDb()
+const LOCAL_WAITLIST_SECRET = process.env.WAITLIST_COOKIE_SECRET || 'local-dev-waitlist-cookie-secret'
 
 function localEnv() {
   return {
     ASSETS: { fetch: async () => new Response('Not found', { status: 404 }) },
     WAITLIST_DB: localWaitlistDb,
-    WAITLIST_COOKIE_SECRET: process.env.WAITLIST_COOKIE_SECRET,
+    WAITLIST_COOKIE_SECRET: LOCAL_WAITLIST_SECRET,
+    WAITLIST_ALLOW_MEMORY: true,
   }
 }
 
@@ -72,16 +74,38 @@ function requestFromNode(req: IncomingMessage, url: string, body?: Buffer) {
   const headers = new Headers()
   for (const [key, value] of Object.entries(req.headers)) {
     if (value == null) continue
+    if (key.toLowerCase() === 'cf-connecting-ip') continue
     headers.set(key, Array.isArray(value) ? value.join(', ') : String(value))
   }
-  if (!headers.get('CF-Connecting-IP')) {
-    headers.set('CF-Connecting-IP', req.socket.remoteAddress || '127.0.0.1')
-  }
+  headers.set('CF-Connecting-IP', req.socket.remoteAddress || '127.0.0.1')
   return new Request(`http://127.0.0.1${url}`, {
     method,
     headers,
     body: body && body.length > 0 ? body : undefined,
   })
+}
+
+function isPublicLocalPath(path: string) {
+  return path === '/waitlist' || path === '/waitlist/' || path === '/privacy' || path === '/privacy/'
+}
+
+function isStaticLocalPath(path: string) {
+  if (path.startsWith('/assets/') || path.startsWith('/src/') || path.startsWith('/@') || path.startsWith('/node_modules/')) {
+    return true
+  }
+  if (path === '/index.html') return false
+  return path.includes('.')
+}
+
+function redirectToWaitlist(res: ServerResponse, url: string) {
+  const incoming = new URL(url, 'http://127.0.0.1')
+  const target = new URL('/waitlist', 'http://127.0.0.1')
+  const ref = incoming.searchParams.get('ref')
+  if (ref) target.searchParams.set('ref', ref)
+  res.statusCode = 302
+  res.setHeader('Location', `${target.pathname}${target.search}`)
+  res.setHeader('Cache-Control', 'no-store')
+  res.end()
 }
 
 function mapsApiProxy(): Plugin {
@@ -90,25 +114,18 @@ function mapsApiProxy(): Plugin {
       const url = req.url ?? ''
       const path = url.split('?')[0] || '/'
 
-      if (path === '/' || path === '/demo' || path === '/demo/') {
+      if (!url.startsWith('/api/') && !isPublicLocalPath(path) && !isStaticLocalPath(path)) {
         void (async () => {
           try {
             const request = requestFromNode(req, url)
             const session = await verifyBetaAccessCookie(request, localEnv())
             if (!session) {
-              const incoming = new URL(url, 'http://127.0.0.1')
-              const target = new URL('/waitlist', 'http://127.0.0.1')
-              const ref = incoming.searchParams.get('ref')
-              if (ref) target.searchParams.set('ref', ref)
-              res.statusCode = 302
-              res.setHeader('Location', `${target.pathname}${target.search}`)
-              res.setHeader('Cache-Control', 'no-store')
-              res.end()
+              redirectToWaitlist(res, url)
               return
             }
             next()
           } catch {
-            next()
+            redirectToWaitlist(res, url)
           }
         })()
         return
