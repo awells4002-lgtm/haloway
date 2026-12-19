@@ -3,158 +3,102 @@ import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import pagesWorker, { API_LIMITS } from './public/_worker.js'
 
-const USER_AGENT = 'HalowayPhase1/0.1 (navigation testing)'
-
-const OVERPASS_UPSTREAMS = [
-  { url: 'https://maps.mail.ru/osm/tools/overpass/api/interpreter', timeoutMs: 20000 },
-  { url: 'https://overpass-api.de/api/interpreter', timeoutMs: 4000 },
-  { url: 'https://overpass.kumi.systems/api/interpreter', timeoutMs: 4000 },
-  { url: 'https://overpass.private.coffee/api/interpreter', timeoutMs: 4000 },
-]
-
-function readBody(req: IncomingMessage): Promise<Buffer> {
+function readBody(req: IncomingMessage, maxBytes: number): Promise<Buffer | 'too-large'> {
   return new Promise((resolve, reject) => {
+    const declared = req.headers['content-length']
+    if (declared != null && declared !== '') {
+      const length = Number(declared)
+      if (Number.isFinite(length) && length > maxBytes) {
+        resolve('too-large')
+        req.resume()
+        return
+      }
+    }
+
     const chunks: Buffer[] = []
-    req.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
-    req.on('end', () => resolve(Buffer.concat(chunks)))
+    let total = 0
+    let settled = false
+
+    const finish = (value: Buffer | 'too-large') => {
+      if (settled) return
+      settled = true
+      resolve(value)
+    }
+
+    req.on('data', (chunk) => {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      total += buffer.length
+      if (total > maxBytes) {
+        req.destroy()
+        finish('too-large')
+        return
+      }
+      chunks.push(buffer)
+    })
+    req.on('end', () => finish(Buffer.concat(chunks)))
     req.on('error', reject)
   })
 }
 
-function sendJson(res: ServerResponse, payload: unknown, status = 200) {
-  res.statusCode = status
-  res.setHeader('Content-Type', 'application/json')
-  res.end(JSON.stringify(payload))
-}
-
-function fallbackFor(url: string): unknown {
-  if (url.startsWith('/api/photon/')) return { type: 'FeatureCollection', features: [] }
-  if (url.startsWith('/api/nominatim/reverse')) {
-    return { place_id: 0, display_name: 'Current location', lat: '0', lon: '0' }
-  }
-  if (url.startsWith('/api/nominatim/')) return []
-  if (url.startsWith('/api/osrm/')) return { code: 'NoRoute', routes: [], message: 'Routing unavailable' }
-  return {}
-}
-
-async function proxyTo(
-  req: IncomingMessage,
-  res: ServerResponse,
-  target: string,
-  requestUrl: string,
-  extraHeaders: Record<string, string> = {},
-) {
-  const body = req.method === 'GET' || req.method === 'HEAD' ? undefined : await readBody(req)
-  const headers: Record<string, string> = {
-    'User-Agent': USER_AGENT,
-    Accept: req.headers.accept || '*/*',
-    ...extraHeaders,
-  }
-  if (req.headers['content-type']) {
-    headers['Content-Type'] = String(req.headers['content-type'])
-  }
-
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      const upstream = await fetch(target, {
-        method: req.method,
-        headers,
-        body,
-        signal: AbortSignal.timeout(12000),
-      })
-      const buffer = Buffer.from(await upstream.arrayBuffer())
-      if (!upstream.ok) {
-        if (attempt < 2) continue
-        sendJson(res, fallbackFor(requestUrl))
-        return
-      }
-      res.statusCode = 200
-      const contentType = upstream.headers.get('content-type')
-      if (contentType) res.setHeader('Content-Type', contentType)
-      res.end(buffer)
-      return
-    } catch {
-      if (attempt < 2) continue
-      sendJson(res, fallbackFor(requestUrl))
-      return
-    }
-  }
-}
-
-async function proxyOverpass(req: IncomingMessage, res: ServerResponse) {
-  const body = await readBody(req)
-
-  for (const target of OVERPASS_UPSTREAMS) {
-    try {
-      const upstream = await fetch(target.url, {
-        method: 'POST',
-        headers: {
-          'User-Agent': USER_AGENT,
-          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
-          Accept: 'application/json',
-        },
-        body,
-        signal: AbortSignal.timeout(target.timeoutMs),
-      })
-      const buffer = Buffer.from(await upstream.arrayBuffer())
-      const looksJson = buffer.length > 0 && buffer[0] === 0x7b
-      if (!upstream.ok || !looksJson) continue
-      const payload = JSON.parse(buffer.toString('utf8')) as {
-        elements?: unknown[]
-        osm3s?: { timestamp_osm_base?: string }
-      }
-      if (!Array.isArray(payload.elements)) continue
-      const timestamp = payload.osm3s?.timestamp_osm_base ?? ''
-      const fresh = timestamp >= '2020'
-      if (payload.elements.length === 0 && !fresh) continue
-      res.statusCode = 200
-      res.setHeader('Content-Type', 'application/json')
-      res.end(buffer)
-      return
-    } catch {
-      // Try the next Overpass mirror.
-    }
-  }
-
-  sendJson(res, { elements: [] })
+function sendWorkerResponse(res: ServerResponse, response: Response) {
+  res.statusCode = response.status
+  response.headers.forEach((value, key) => {
+    res.setHeader(key, value)
+  })
+  void response.arrayBuffer().then((buffer) => {
+    res.end(Buffer.from(buffer))
+  })
 }
 
 function mapsApiProxy(): Plugin {
   const attach = (middlewares: { use: (fn: (req: IncomingMessage, res: ServerResponse, next: () => void) => void) => void }) => {
     middlewares.use((req, res, next) => {
       const url = req.url ?? ''
+      if (!url.startsWith('/api/')) {
+        next()
+        return
+      }
+
       void (async () => {
         try {
-          if (url.startsWith('/api/osrm/')) {
-            await proxyTo(
-              req,
-              res,
-              `https://router.project-osrm.org/${url.slice('/api/osrm/'.length)}`,
-              url,
-            )
-            return
+          const method = req.method || 'GET'
+          const headers = new Headers()
+          for (const [key, value] of Object.entries(req.headers)) {
+            if (value == null) continue
+            headers.set(key, Array.isArray(value) ? value.join(', ') : String(value))
           }
-          if (url.startsWith('/api/photon/')) {
-            await proxyTo(req, res, `https://photon.komoot.io/${url.slice('/api/photon/'.length)}`, url)
-            return
+          if (!headers.get('CF-Connecting-IP')) {
+            headers.set('CF-Connecting-IP', req.socket.remoteAddress || '127.0.0.1')
           }
-          if (url.startsWith('/api/nominatim/')) {
-            await proxyTo(
-              req,
-              res,
-              `https://nominatim.openstreetmap.org/${url.slice('/api/nominatim/'.length)}`,
-              url,
-            )
-            return
+
+          let body: Buffer | undefined
+          if (method !== 'GET' && method !== 'HEAD') {
+            const read = await readBody(req, API_LIMITS.overpassBodyBytes)
+            if (read === 'too-large') {
+              res.statusCode = 413
+              res.setHeader('Content-Type', 'application/json; charset=utf-8')
+              res.setHeader('X-Content-Type-Options', 'nosniff')
+              res.end(JSON.stringify({ error: 'Request body too large' }))
+              return
+            }
+            body = read
           }
-          if (url.startsWith('/api/overpass')) {
-            await proxyOverpass(req, res)
-            return
-          }
-          next()
+
+          const request = new Request(`http://127.0.0.1${url}`, {
+            method,
+            headers,
+            body: body && body.length > 0 ? body : undefined,
+          })
+          const response = await pagesWorker.fetch(request, {
+            ASSETS: { fetch: async () => new Response('Not found', { status: 404 }) },
+          })
+          sendWorkerResponse(res, response)
         } catch {
-          sendJson(res, fallbackFor(url))
+          res.statusCode = 502
+          res.setHeader('Content-Type', 'application/json; charset=utf-8')
+          res.end(JSON.stringify({ error: 'Upstream request failed' }))
         }
       })()
     })
@@ -174,11 +118,9 @@ function mapsApiProxy(): Plugin {
 export default defineConfig({
   plugins: [react(), tailwindcss(), mapsApiProxy()],
   server: {
-    host: true,
     port: 5173,
   },
   preview: {
-    host: true,
     port: 4173,
   },
   test: {

@@ -67,6 +67,7 @@ The browser talks only to same-origin `/api/*` routes. Locally, Vite’s dev and
 - `/api/photon`
 - `/api/nominatim`
 - `/api/overpass`
+- `/api/approx-location`
 
 Routing, geocoding, and POI lookup sit behind swappable interfaces in `src/providers/types.ts`:
 
@@ -85,7 +86,7 @@ src/
   map/          MapLibre canvas, layers, basemap styles
   providers/    RoutingProvider / GeocodingProvider / PoiProvider
   ui/           glass sheet, category icons, formatters
-public/         Concept B Sunset Halo icons, PWA manifest, _worker.js
+public/         Concept B Sunset Halo icons, PWA manifest, _worker.js, _headers
 ```
 
 ## Local Development
@@ -113,7 +114,7 @@ npm run preview
 
 1. Run `npm run build`.
 2. Deploy the `dist/` directory to Cloudflare Pages.
-3. Confirm `dist/_worker.js` is present so Pages advanced mode can serve `/api/*`.
+3. Confirm `dist/_worker.js` and `dist/_headers` are present so Pages advanced mode can serve `/api/*` with security headers.
 
 The live Phase 1 deployment is [https://haloway-d6u.pages.dev](https://haloway-d6u.pages.dev).
 

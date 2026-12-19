@@ -54,9 +54,16 @@ input {
 }
 
 .app-shell {
-  position: relative;
+  display: flex;
+  flex-direction: column;
   width: 100%;
   height: 100%;
+}
+
+.app-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
 }
 
 .map-canvas,
@@ -232,7 +239,6 @@ input {
   font-size: 13px;
 }
 
-.preset-row,
 .chip-row {
   display: flex;
   flex-wrap: wrap;
@@ -633,53 +639,28 @@ input {
   top: calc(96px + env(safe-area-inset-top));
 }
 
-.attrib-badge {
-  position: absolute;
-  right: 12px;
-  bottom: calc(var(--sheet-offset, 128px) + env(safe-area-inset-bottom));
-  z-index: 9;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 8px;
-  border-radius: 9999px;
-  font-size: 11px;
-  line-height: 1.2;
-  color: var(--label);
-  pointer-events: auto;
-}
-
-.app-shell.desktop .attrib-badge {
-  bottom: 16px;
-}
-
-.app-shell.mobile.detent-full .attrib-badge {
-  display: none;
-}
-
-.sheet-attrib {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
+.attrib-footer {
   flex: none;
-  padding: 8px 16px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 4px 12px calc(4px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--hairline);
+  background: var(--bg);
+  color: var(--secondary);
   font-size: 11px;
   line-height: 1.2;
-  color: var(--secondary);
+  z-index: 10;
 }
 
-.sheet-attrib a {
+.attrib-footer a {
   color: inherit;
   text-decoration: none;
 }
 
-.attrib-badge a {
-  color: inherit;
-  text-decoration: none;
-}
-
-.attrib-badge a:hover {
+.attrib-footer a:hover {
   text-decoration: underline;
 }
 

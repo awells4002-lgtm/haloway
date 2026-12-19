@@ -17,15 +17,20 @@ type BottomSheetProps = {
 }
 
 export function BottomSheet({ detent, onDetentChange, children, footer }: BottomSheetProps) {
+  const sheetRef = useRef<HTMLElement | null>(null)
   const [viewport, setViewport] = useState(() => window.innerHeight)
   const [dragHeight, setDragHeight] = useState<number | null>(null)
   const startY = useRef(0)
   const startHeight = useRef(0)
 
   useEffect(() => {
-    const onResize = () => setViewport(window.innerHeight)
-    window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
+    const measure = () => {
+      const stageHeight = sheetRef.current?.parentElement?.clientHeight
+      setViewport(stageHeight && stageHeight > 0 ? stageHeight : window.innerHeight)
+    }
+    measure()
+    window.addEventListener('resize', measure)
+    return () => window.removeEventListener('resize', measure)
   }, [])
 
   const height = dragHeight ?? detentHeight(detent, viewport)
@@ -58,6 +63,7 @@ export function BottomSheet({ detent, onDetentChange, children, footer }: Bottom
 
   return (
     <section
+      ref={sheetRef}
       className="bottom-sheet glass"
       style={{ height }}
       data-testid="bottom-sheet"

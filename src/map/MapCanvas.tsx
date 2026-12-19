@@ -23,6 +23,9 @@ type MapCanvasProps = {
   userHeading: number | null
   previewStop: Place | null
   layers: RouteLayerState
+  openingCenter: LngLat
+  openingZoom: number
+  openingSource: 'gps' | 'approx' | 'continental'
   fitToken: string
   followUser: boolean
   recenterToken: string
@@ -80,6 +83,9 @@ export function MapCanvas({
   userHeading,
   previewStop,
   layers,
+  openingCenter,
+  openingZoom,
+  openingSource,
   fitToken,
   followUser,
   recenterToken,
@@ -96,6 +102,8 @@ export function MapCanvas({
   const headingRef = useRef(userHeading)
   const onUserPanRef = useRef(onUserPan)
   const fallbackUsed = useRef(false)
+  const openingCenterRef = useRef(openingCenter)
+  const openingZoomRef = useRef(openingZoom)
 
   useEffect(() => {
     layersRef.current = layers
@@ -114,13 +122,18 @@ export function MapCanvas({
   }, [onUserPan])
 
   useEffect(() => {
+    openingCenterRef.current = openingCenter
+    openingZoomRef.current = openingZoom
+  }, [openingCenter, openingZoom])
+
+  useEffect(() => {
     if (!containerRef.current || mapRef.current) return
 
     const map = new MapLibreMap({
       container: containerRef.current,
       style: BASEMAPS[appearance].primary,
-      center: [-122.4194, 37.7749],
-      zoom: 12,
+      center: [openingCenterRef.current.lng, openingCenterRef.current.lat],
+      zoom: openingZoomRef.current,
       attributionControl: false,
     })
     mapRef.current = map
@@ -238,6 +251,16 @@ export function MapCanvas({
 
   useEffect(() => {
     const map = mapRef.current
+    if (!map || followUser || destination) return
+    map.easeTo({
+      center: [openingCenter.lng, openingCenter.lat],
+      zoom: openingZoom,
+      duration: 450,
+    })
+  }, [destination, followUser, openingCenter.lat, openingCenter.lng, openingZoom])
+
+  useEffect(() => {
+    const map = mapRef.current
     if (!map || followUser) return
     const coords = [
       ...(origin ? [[origin.coordinate.lng, origin.coordinate.lat] as [number, number]] : []),
@@ -266,5 +289,15 @@ export function MapCanvas({
     })
   }, [fitToken])
 
-  return <div ref={containerRef} className="map-canvas" data-testid="map-canvas" />
+  return (
+    <div
+      ref={containerRef}
+      className="map-canvas"
+      data-testid="map-canvas"
+      data-opening-lat={openingCenter.lat.toFixed(4)}
+      data-opening-lng={openingCenter.lng.toFixed(4)}
+      data-opening-zoom={String(openingZoom)}
+      data-opening-source={openingSource}
+    />
+  )
 }
