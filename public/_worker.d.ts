@@ -1,3 +1,5 @@
+export const OVERPASS_HOSTS: string[]
+
 export const API_LIMITS: {
   maxQueryLength: number
   maxQueryParams: number

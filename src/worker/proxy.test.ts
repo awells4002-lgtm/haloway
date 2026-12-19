@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import worker, {
   API_LIMITS,
+  OVERPASS_HOSTS,
   extractOverpassQuery,
   resetRateLimitForTests,
   validateOverpassQuery,
@@ -150,7 +151,7 @@ describe('pages worker proxy hardening', () => {
     expect(await redirect.json()).toEqual({ error: 'Upstream redirect rejected' })
   })
 
-  it('aborts losing Overpass mirror fetches after the first valid JSON response', async () => {
+  it('aborts losing Overpass mirror fetches after the first non-empty JSON response', async () => {
     const aborted: string[] = []
     const fetched: string[] = []
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -178,7 +179,98 @@ describe('pages worker proxy hardening', () => {
     expect(response.status).toBe(200)
     await new Promise((resolve) => setTimeout(resolve, 30))
     expect(aborted.length).toBeGreaterThan(0)
-    expect(fetched.every((url) => /overpass-api\.de|overpass\.osm\.ch|overpass\.private\.coffee|overpass\.kumi\.systems/.test(url))).toBe(true)
+    expect(fetched.every((url) => /overpass-api\.de|overpass\.private\.coffee|overpass\.kumi\.systems/.test(url))).toBe(true)
+    expect(fetched.some((url) => url.includes('overpass.osm.ch'))).toBe(false)
+  })
+
+  it('keeps only global Overpass mirrors and excludes regional-only hosts', () => {
+    expect(OVERPASS_HOSTS).toEqual([
+      'https://lz4.overpass-api.de',
+      'https://overpass-api.de',
+      'https://overpass.private.coffee',
+      'https://overpass.kumi.systems',
+    ])
+    expect(OVERPASS_HOSTS.some((host) => host.includes('overpass.osm.ch'))).toBe(false)
+    expect(OVERPASS_HOSTS.some((host) => /osm\.ch|openstreetmap\.ie|atownsend|maprva|osm\.lat|bbbike/.test(host))).toBe(
+      false,
+    )
+  })
+
+  it('waits for a non-empty global Overpass response when a faster mirror returns empty elements', async () => {
+    const aborted: string[] = []
+    const completed: string[] = []
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const signal = init?.signal
+      if (url.includes('lz4.overpass-api.de')) {
+        completed.push(url)
+        return jsonResponse({ elements: [] })
+      }
+      if (url.includes('https://overpass-api.de/')) {
+        return await new Promise<Response>((resolve, reject) => {
+          let settled = false
+          const timer = setTimeout(() => {
+            settled = true
+            completed.push(url)
+            resolve(jsonResponse({ elements: [{ type: 'node', id: 42, lat: 37.78, lon: -122.41 }] }))
+          }, 80)
+          signal?.addEventListener('abort', () => {
+            if (settled) return
+            clearTimeout(timer)
+            aborted.push(url)
+            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+          })
+        })
+      }
+      return await new Promise<Response>((resolve, reject) => {
+        let settled = false
+        const timer = setTimeout(() => {
+          settled = true
+          completed.push(url)
+          resolve(jsonResponse({ elements: [] }))
+        }, 1000)
+        signal?.addEventListener('abort', () => {
+          if (settled) return
+          clearTimeout(timer)
+          aborted.push(url)
+          reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+        })
+      })
+    }) as typeof fetch
+
+    const response = await invoke('/api/overpass', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+      body: `data=${encodeURIComponent(VALID_OVERPASS)}`,
+    })
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({
+      elements: [{ type: 'node', id: 42, lat: 37.78, lon: -122.41 }],
+    })
+    expect(completed.some((url) => url.includes('https://overpass-api.de/'))).toBe(true)
+    expect(aborted.some((url) => url.includes('https://overpass-api.de/'))).toBe(false)
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(aborted.length).toBeGreaterThan(0)
+  })
+
+  it('returns a clean empty Overpass payload when every mirror finishes with no elements', async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('lz4.overpass-api.de')) return jsonResponse({ elements: [] })
+      if (url.includes('overpass')) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        return jsonResponse({ elements: [] })
+      }
+      return jsonResponse({ elements: [] })
+    }) as typeof fetch
+
+    const response = await invoke('/api/overpass', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+      body: `data=${encodeURIComponent(VALID_OVERPASS)}`,
+    })
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ elements: [] })
   })
 
   it('serves GET /api/approx-location from request.cf with no-store JSON and rejects other methods', async () => {
