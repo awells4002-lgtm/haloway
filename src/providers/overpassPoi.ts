@@ -24,8 +24,14 @@ const CATEGORY_FILTERS: Record<PoiCategory, string[]> = {
   ev: ['nwr["amenity"="charging_station"]'],
 }
 
-function sanitizeQuery(query: string): string {
-  return query.replace(/["\\]/g, '').trim()
+const MAX_QUERY_LENGTH = 64
+
+export function sanitizeQuery(query: string): string {
+  return query
+    .trim()
+    .slice(0, MAX_QUERY_LENGTH)
+    .replace(/["\n\r]/g, '')
+    .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
 function mergePlaces(primary: Place[], secondary: Place[]): Place[] {
@@ -76,7 +82,7 @@ function elementPlace(element: OverpassElement): Place | null {
   }
 }
 
-function buildQuery(request: PoiSearchRequest, box: BBox): string {
+export function buildQuery(request: PoiSearchRequest, box: BBox): string {
   const clause = bboxClause(box)
   const parts: string[] = []
   if (request.category) {
@@ -85,9 +91,11 @@ function buildQuery(request: PoiSearchRequest, box: BBox): string {
     }
   } else if (request.query) {
     const q = sanitizeQuery(request.query)
-    parts.push(`nwr["name"~"${q}",i](${clause});`)
-    parts.push(`nwr["amenity"~"${q}",i](${clause});`)
-    parts.push(`nwr["shop"~"${q}",i](${clause});`)
+    if (q) {
+      parts.push(`nwr["name"~"${q}",i](${clause});`)
+      parts.push(`nwr["amenity"~"${q}",i](${clause});`)
+      parts.push(`nwr["shop"~"${q}",i](${clause});`)
+    }
   } else {
     for (const filters of Object.values(CATEGORY_FILTERS)) {
       for (const filter of filters) {

@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { MapCanvas } from './map/MapCanvas'
 import { createDefaultProviders } from './providers'
-import { FALLBACK_ORIGIN, ROUTE_PRESETS } from './state/presets'
+import { openingViewFor } from './geo/openingView'
+import { useApproxLocation } from './hooks/useApproxLocation'
 import { useAppearance } from './hooks/useAppearance'
 import { useIsDesktop } from './hooks/useIsDesktop'
 import {
@@ -76,6 +77,7 @@ export default function App() {
   const { appearance, toggleAppearance } = useAppearance()
   const desktop = useIsDesktop()
   const live = useLiveLocation()
+  const approxLocation = useApproxLocation()
   const [mode, setMode] = useState<AppMode>('search')
   const [detent, setDetent] = useState<SheetDetent>('half')
   const [origin, setOrigin] = useState<Place | null>(null)
@@ -136,6 +138,10 @@ export default function App() {
   )
   const userPosition = live.fix?.coordinate ?? origin?.coordinate ?? null
   const userHeading = live.fix?.heading ?? null
+  const openingView = useMemo(
+    () => openingViewFor(live.fix?.coordinate ?? null, approxLocation),
+    [approxLocation, live.fix?.coordinate],
+  )
 
   const remainingDistance = activeRoute
     ? Math.max(0, lineLengthMeters(activeRoute.coordinates) - progressMeters)
@@ -159,7 +165,12 @@ export default function App() {
   const queryLabel = poiCategory
     ? POI_CATEGORIES.find((item) => item.id === poiCategory)?.label ?? ''
     : poiQuery
-  const locationNote = locationStatusMessage(live.status)
+  const locationNote =
+    live.status === 'denied'
+      ? 'Location permission denied. Route planning still works — retry location or search for a start.'
+      : live.status === 'unavailable'
+        ? 'Location unavailable. Route planning still works — retry or search for a start.'
+        : locationStatusMessage(live.status)
   const showLocationRetry = live.status === 'denied' || live.status === 'unavailable'
 
   const showToast = useCallback((message: string) => {
@@ -230,12 +241,6 @@ export default function App() {
       setOrigin({ ...resolved, name: 'Current Location', coordinate: live.fix!.coordinate })
     })
   }, [inStopFlow, live.fix, navigating])
-
-  useEffect(() => {
-    if (live.status === 'pending' || live.fix || originLocked.current) return
-    setOrigin((current) => current ?? FALLBACK_ORIGIN)
-    setOriginQuery((current) => current || FALLBACK_ORIGIN.name)
-  }, [live.fix, live.status])
 
   useEffect(() => {
     const plannedRow = planned.find((row) => row.id === activeField)
@@ -370,12 +375,17 @@ export default function App() {
       )
       const via = navigating ? stops : plannedStops
       const current = navigating
-        ? (userPosition ?? origin?.coordinate ?? FALLBACK_ORIGIN.coordinate)
-        : (origin?.coordinate ?? userPosition ?? FALLBACK_ORIGIN.coordinate)
+        ? (userPosition ?? origin?.coordinate ?? openingView.center)
+        : (origin?.coordinate ?? userPosition ?? openingView.center)
+      const destinationCoordinate = destination?.coordinate
+      if (!destinationCoordinate) {
+        setRankedStops([])
+        return
+      }
       const waypoints = remainingWaypoints(
         current,
         via,
-        destination?.coordinate ?? FALLBACK_ORIGIN.coordinate,
+        destinationCoordinate,
       )
       const ranked = await rankCorridorMatches(corridor, waypoints, durationFor)
       if (!controller.signal.aborted) setRankedStops(ranked)
@@ -394,6 +404,8 @@ export default function App() {
     destination?.coordinate,
     durationFor,
     navigating,
+    openingView.center.lat,
+    openingView.center.lng,
     origin?.coordinate,
     plannedStops,
     poiCategory,
@@ -560,21 +572,6 @@ export default function App() {
     const from = placeFromLocation(userPosition, origin?.name ?? 'Current Location')
     await calculateRoutes(from, destination, nextStops, false)
     setProgressMeters(0)
-  }
-
-  const applyPreset = (id: string) => {
-    const preset = ROUTE_PRESETS.find((item) => item.id === id)
-    if (!preset) return
-    originLocked.current = true
-    setOrigin(preset.origin)
-    setDestination(preset.destination)
-    setOriginQuery(preset.origin.name)
-    setDestinationQuery(preset.destination.name)
-    setPlanned([])
-    setNavStarted(false)
-    setStops([])
-    setMode('search')
-    setSuggestions([])
   }
 
   const pickSuggestion = (place: Place) => {
@@ -751,18 +748,6 @@ export default function App() {
             </button>
           )}
           {suggestionList}
-          <div className="preset-row">
-            {ROUTE_PRESETS.map((preset) => (
-              <button
-                key={preset.id}
-                className="chip"
-                data-testid={`preset-${preset.id}`}
-                onClick={() => applyPreset(preset.id)}
-              >
-                {preset.label}
-              </button>
-            ))}
-          </div>
           {routing && <p className="muted">Calculating routes…</p>}
           {routeError && <p className="muted">{routeError}</p>}
         </div>
@@ -1091,18 +1076,8 @@ export default function App() {
       className={`app-shell ${desktop ? 'desktop' : 'mobile'} detent-${detent} ${
         navigating ? 'navigating' : ''
       }`}
-      style={
-        {
-          '--sheet-offset': desktop
-            ? '16px'
-            : detent === 'peek'
-              ? '128px'
-              : detent === 'half'
-                ? 'calc(46vh + 12px)'
-                : 'calc(90vh + 12px)',
-        } as CSSProperties
-      }
     >
+      <div className="app-stage">
       <MapCanvas
         appearance={appearance}
         origin={origin}
@@ -1117,6 +1092,9 @@ export default function App() {
         }
         previewStop={preview?.place ?? null}
         layers={layers}
+        openingCenter={openingView.center}
+        openingZoom={openingView.zoom}
+        openingSource={openingView.source}
         fitToken={fitToken}
         followUser={followUser}
         recenterToken={recenterToken}
@@ -1194,34 +1172,12 @@ export default function App() {
                   Go
                 </button>
               </div>
-            ) : detent === 'full' ? (
-              <div className="sheet-attrib" data-testid="sheet-attrib">
-                <a
-                  href="https://www.openstreetmap.org/copyright"
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  © OpenStreetMap contributors
-                </a>
-                <span>OSRM</span>
-              </div>
             ) : null
           }
         >
           {panel}
         </BottomSheet>
       )}
-
-      <div className="attrib-badge glass" data-testid="attrib-badge">
-        <a
-          href="https://www.openstreetmap.org/copyright"
-          target="_blank"
-          rel="noreferrer"
-        >
-          © OpenStreetMap contributors
-        </a>
-        <span>OSRM</span>
-      </div>
 
       {toast && (
         <div className="toast tabular" data-testid="toast">
@@ -1231,6 +1187,18 @@ export default function App() {
           {toast}
         </div>
       )}
+      </div>
+
+      <footer className="attrib-footer" data-testid="attrib-badge">
+        <a
+          href="https://www.openstreetmap.org/copyright"
+          target="_blank"
+          rel="noreferrer"
+        >
+          © OpenStreetMap contributors
+        </a>
+        <span>OSRM</span>
+      </footer>
     </div>
   )
 }
