@@ -18,9 +18,43 @@ export const API_LIMITS: {
   rateLimitPost: number
 }
 
+export const WAITLIST_LIMITS: {
+  bodyBytes: number
+  preferenceBodyBytes: number
+  emailMaxLength: number
+  rateWindowMs: number
+  rateLimit: number
+  cookieName: string
+  cookieMaxAge: number
+  referralCodeLength: number
+}
+
+export const FAVORITE_STOPS: string[]
+
 export const CONTENT_SECURITY_POLICY: string
 
 export function resetRateLimitForTests(): void
+
+export function resetWaitlistForTests(): void
+
+export function createMemoryWaitlistDb(): {
+  rows: Array<Record<string, unknown>>
+  reset: () => void
+  prepare: (sql: string) => {
+    bind: (...params: unknown[]) => {
+      first: () => Promise<Record<string, unknown> | null>
+      run: () => Promise<{ success: boolean; meta: { changes: number } }>
+      all: () => Promise<{ results: Array<Record<string, unknown>> }>
+    }
+  }
+}
+
+export function isValidWaitlistEmail(value: unknown): boolean
+
+export function verifyBetaAccessCookie(
+  request: Request,
+  env?: { WAITLIST_COOKIE_SECRET?: string },
+): Promise<{ referralCode: string; issuedAt: number } | null>
 
 export function validateApiRequest(
   method: string,
@@ -43,7 +77,11 @@ export function approxLocationFromRequest(request: Request): {
 declare const worker: {
   fetch(
     request: Request,
-    env: { ASSETS: { fetch: (request: Request) => Promise<Response> } },
+    env: {
+      ASSETS: { fetch: (request: Request) => Promise<Response> }
+      WAITLIST_DB?: ReturnType<typeof createMemoryWaitlistDb>
+      WAITLIST_COOKIE_SECRET?: string
+    },
     ctx?: { waitUntil?: (promise: Promise<unknown>) => void },
   ): Promise<Response>
 }

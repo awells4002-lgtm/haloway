@@ -328,7 +328,7 @@ describe('pages worker proxy hardening', () => {
     expect(api.headers.get('Referrer-Policy')).toBe('strict-origin-when-cross-origin')
     expect(api.headers.get('Permissions-Policy')).toContain('geolocation=(self)')
 
-    const asset = await worker.fetch(new Request('https://haloway.test/'), {
+    const asset = await worker.fetch(new Request('https://haloway.test/waitlist'), {
       ASSETS: { fetch: async () => new Response('<html></html>', { status: 200, headers: { 'Content-Type': 'text/html' } }) },
     })
     expect(asset.headers.get('Content-Security-Policy')).toContain("script-src 'self'")
