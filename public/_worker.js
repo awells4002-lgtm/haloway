@@ -81,9 +81,106 @@ const OVERPASS_EXACT_FILTERS = new Set([
 ]);
 
 const rateBuckets = new Map();
+const waitlistPostRateBuckets = new Map();
+const waitlistStatusRateBuckets = new Map();
+
+export const WAITLIST_LIMITS = {
+  bodyBytes: 2048,
+  preferenceBodyBytes: 512,
+  emailMaxLength: 254,
+  rateWindowMs: 10 * 60_000,
+  rateLimit: 10,
+  cookieName: "haloway_beta_access",
+  cookieMaxAge: 2_592_000,
+  referralCodeLength: 8,
+};
+
+export const FAVORITE_STOPS = ["coffee", "food", "gas", "ev"];
+
+const REFERRAL_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+const memoryWaitlistDb = createMemoryWaitlistDb();
 
 export function resetRateLimitForTests() {
   rateBuckets.clear();
+  waitlistPostRateBuckets.clear();
+  waitlistStatusRateBuckets.clear();
+}
+
+export function resetWaitlistForTests() {
+  memoryWaitlistDb.reset();
+  waitlistPostRateBuckets.clear();
+  waitlistStatusRateBuckets.clear();
+}
+
+export function createMemoryWaitlistDb() {
+  const rows = [];
+  let nextId = 1;
+
+  function clone(row) {
+    return row ? { ...row } : null;
+  }
+
+  return {
+    rows,
+    reset() {
+      rows.length = 0;
+      nextId = 1;
+    },
+    prepare(sql) {
+      const statement = String(sql).replace(/\s+/g, " ").trim();
+      return {
+        bind(...params) {
+          return {
+            async first() {
+              if (statement.includes("FROM waitlist_signups WHERE email = ?")) {
+                return clone(rows.find((row) => row.email === params[0]) || null);
+              }
+              if (statement.includes("FROM waitlist_signups WHERE referral_code = ?")) {
+                return clone(rows.find((row) => row.referral_code === params[0]) || null);
+              }
+              return null;
+            },
+            async run() {
+              if (statement.startsWith("INSERT INTO waitlist_signups")) {
+                const [email, marketingOptIn, referralCode, referredBy, favoriteStop, createdAt, updatedAt] = params;
+                if (rows.some((row) => row.email === email)) {
+                  throw new Error("UNIQUE constraint failed: waitlist_signups.email");
+                }
+                if (rows.some((row) => row.referral_code === referralCode)) {
+                  throw new Error("UNIQUE constraint failed: waitlist_signups.referral_code");
+                }
+                const row = {
+                  id: nextId,
+                  email,
+                  marketing_opt_in: marketingOptIn,
+                  referral_code: referralCode,
+                  referred_by: referredBy,
+                  favorite_stop: favoriteStop,
+                  created_at: createdAt,
+                  updated_at: updatedAt,
+                };
+                nextId += 1;
+                rows.push(row);
+                return { success: true, meta: { last_row_id: row.id, changes: 1 } };
+              }
+              if (statement.startsWith("UPDATE waitlist_signups SET favorite_stop")) {
+                const [favoriteStop, updatedAt, referralCode] = params;
+                const row = rows.find((entry) => entry.referral_code === referralCode);
+                if (!row) return { success: true, meta: { changes: 0 } };
+                row.favorite_stop = favoriteStop;
+                row.updated_at = updatedAt;
+                return { success: true, meta: { changes: 1 } };
+              }
+              return { success: true, meta: { changes: 0 } };
+            },
+            async all() {
+              return { results: rows.map(clone) };
+            },
+          };
+        },
+      };
+    },
+  };
 }
 
 function applySecurityHeaders(headers) {
@@ -699,9 +796,425 @@ function withAssetHeaders(response) {
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
+function waitlistJson(payload, status, extra) {
+  const headers = new Headers({
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  applySecurityHeaders(headers);
+  if (extra) {
+    for (const [key, value] of Object.entries(extra)) {
+      if (key.toLowerCase() === "set-cookie") headers.append("Set-Cookie", value);
+      else headers.set(key, value);
+    }
+  }
+  return new Response(JSON.stringify(payload), { status, headers });
+}
+
+function waitlistError(status, error, extra) {
+  return waitlistJson({ error }, status, extra);
+}
+
+function allowMemoryWaitlist(env) {
+  return Boolean(env && (env.WAITLIST_ALLOW_MEMORY === true || env.WAITLIST_ALLOW_MEMORY === "1"));
+}
+
+function waitlistDb(env) {
+  if (env && env.WAITLIST_DB && typeof env.WAITLIST_DB.prepare === "function") return env.WAITLIST_DB;
+  if (allowMemoryWaitlist(env)) return memoryWaitlistDb;
+  return null;
+}
+
+function checkWaitlistRateLimit(ip, kind) {
+  const now = Date.now();
+  const buckets = kind === "status" ? waitlistStatusRateBuckets : waitlistPostRateBuckets;
+  const key = `${ip || "unknown"}:${kind}`;
+  let bucket = buckets.get(key);
+  if (!bucket || now - bucket.start >= WAITLIST_LIMITS.rateWindowMs) {
+    bucket = { start: now, count: 0 };
+    buckets.set(key, bucket);
+  }
+  bucket.count += 1;
+  if (buckets.size > 5000) {
+    for (const [entryKey, entry] of buckets) {
+      if (now - entry.start >= WAITLIST_LIMITS.rateWindowMs) buckets.delete(entryKey);
+    }
+  }
+  if (bucket.count > WAITLIST_LIMITS.rateLimit) {
+    return Math.max(1, Math.ceil((bucket.start + WAITLIST_LIMITS.rateWindowMs - now) / 1000));
+  }
+  return 0;
+}
+
+function waitlistConfigError(env) {
+  if (!cookieSecret(env)) return waitlistError(503, "Waitlist unavailable");
+  if (!waitlistDb(env)) return waitlistError(503, "Waitlist unavailable");
+  return null;
+}
+
+function normalizeEmail(value) {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+export function isValidWaitlistEmail(value) {
+  const email = normalizeEmail(value);
+  if (!email || email.length > WAITLIST_LIMITS.emailMaxLength) return false;
+  if (email.includes("..") || email.startsWith(".") || email.endsWith(".")) return false;
+  return /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(
+    email,
+  );
+}
+
+function isReferralCode(value) {
+  return typeof value === "string" && /^[A-Za-z0-9]{6,16}$/.test(value);
+}
+
+function randomReferralCode() {
+  const bytes = new Uint8Array(WAITLIST_LIMITS.referralCodeLength);
+  crypto.getRandomValues(bytes);
+  let code = "";
+  for (const byte of bytes) code += REFERRAL_ALPHABET[byte % REFERRAL_ALPHABET.length];
+  return code;
+}
+
+function bytesToBase64Url(bytes) {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function timingSafeEqual(left, right) {
+  const a = String(left);
+  const b = String(right);
+  const length = Math.max(a.length, b.length);
+  let mismatch = a.length === b.length ? 0 : 1;
+  for (let i = 0; i < length; i += 1) {
+    mismatch |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  }
+  return mismatch === 0;
+}
+
+async function hmacSha256(secret, payload) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payload));
+  return bytesToBase64Url(new Uint8Array(signature));
+}
+
+function cookieSecret(env) {
+  const secret = env && typeof env.WAITLIST_COOKIE_SECRET === "string" ? env.WAITLIST_COOKIE_SECRET.trim() : "";
+  return secret || "";
+}
+
+function isLocalHttpHost(hostname) {
+  return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "[::1]";
+}
+
+function shouldSecureCookie(requestUrl) {
+  if (requestUrl.protocol === "https:") return true;
+  return !isLocalHttpHost(requestUrl.hostname);
+}
+
+async function issueBetaCookie(session, env, requestUrl) {
+  const secret = cookieSecret(env);
+  if (!secret) throw new Error("WAITLIST_COOKIE_SECRET is required");
+  const issuedAt = Math.floor(Date.now() / 1000);
+  const payload =
+    session.scope === "demo" ? `d.demo.${issuedAt}` : `m.${session.referralCode}.${issuedAt}`;
+  const token = `s1.${payload}.${await hmacSha256(secret, payload)}`;
+  const parts = [
+    `${WAITLIST_LIMITS.cookieName}=${token}`,
+    "HttpOnly",
+    "SameSite=Lax",
+    "Path=/",
+    `Max-Age=${WAITLIST_LIMITS.cookieMaxAge}`,
+  ];
+  if (shouldSecureCookie(requestUrl)) parts.push("Secure");
+  return parts.join("; ");
+}
+
+function readCookie(request, name) {
+  const header = request.headers.get("Cookie") || "";
+  for (const part of header.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq === -1) continue;
+    if (trimmed.slice(0, eq) === name) return trimmed.slice(eq + 1);
+  }
+  return "";
+}
+
+export async function verifyBetaAccessCookie(request, env) {
+  const token = readCookie(request, WAITLIST_LIMITS.cookieName);
+  if (!token) return null;
+  const secret = cookieSecret(env);
+  if (!secret) return null;
+  const now = Math.floor(Date.now() / 1000);
+
+  const member = token.match(/^s1\.m\.([A-Za-z0-9]{6,16})\.(\d+)\.([A-Za-z0-9_-]+)$/);
+  if (member) {
+    const [, referralCode, issuedRaw, signature] = member;
+    const issuedAt = Number(issuedRaw);
+    if (!Number.isInteger(issuedAt) || issuedAt > now + 300 || now - issuedAt > WAITLIST_LIMITS.cookieMaxAge) return null;
+    const expected = await hmacSha256(secret, `m.${referralCode}.${issuedAt}`);
+    if (!timingSafeEqual(signature, expected)) return null;
+    return { scope: "member", referralCode, issuedAt };
+  }
+
+  const demo = token.match(/^s1\.d\.demo\.(\d+)\.([A-Za-z0-9_-]+)$/);
+  if (!demo) return null;
+  const issuedAt = Number(demo[1]);
+  if (!Number.isInteger(issuedAt) || issuedAt > now + 300 || now - issuedAt > WAITLIST_LIMITS.cookieMaxAge) return null;
+  const expected = await hmacSha256(secret, `d.demo.${issuedAt}`);
+  if (!timingSafeEqual(demo[2], expected)) return null;
+  return { scope: "demo", issuedAt };
+}
+
+async function parseJsonBody(request, maxBytes) {
+  const body = await readBodyWithLimit(request, maxBytes);
+  if (body.error) {
+    const status = body.error.status;
+    const payload = await body.error.json().catch(() => ({ error: "Invalid request" }));
+    return { error: waitlistError(status, payload.error || "Invalid request") };
+  }
+  if (!body.text || !body.text.trim()) return { error: waitlistError(400, "JSON body is required") };
+  try {
+    const parsed = JSON.parse(body.text);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { error: waitlistError(400, "JSON body must be an object") };
+    }
+    return { value: parsed };
+  } catch {
+    return { error: waitlistError(400, "Invalid JSON") };
+  }
+}
+
+async function lookupSignupByEmail(db, email) {
+  return db.prepare("SELECT id, email, referral_code, favorite_stop, referred_by FROM waitlist_signups WHERE email = ?").bind(email).first();
+}
+
+async function lookupSignupByCode(db, referralCode) {
+  return db
+    .prepare("SELECT id, email, referral_code, favorite_stop, referred_by FROM waitlist_signups WHERE referral_code = ?")
+    .bind(referralCode)
+    .first();
+}
+
+async function resolveReferredBy(db, rawRef, email) {
+  if (!isReferralCode(rawRef)) return null;
+  const referrer = await lookupSignupByCode(db, rawRef);
+  if (!referrer) return null;
+  if (referrer.email === email) return null;
+  return referrer.referral_code;
+}
+
+async function insertSignup(db, { email, referredBy }) {
+  const now = new Date().toISOString();
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const referralCode = randomReferralCode();
+    try {
+      await db
+        .prepare(
+          "INSERT INTO waitlist_signups (email, marketing_opt_in, referral_code, referred_by, favorite_stop, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(email, 1, referralCode, referredBy, null, now, now)
+        .run();
+      return { referralCode, favoriteStop: null };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/UNIQUE constraint failed: waitlist_signups.email/i.test(message)) {
+        const existing = await lookupSignupByEmail(db, email);
+        if (existing) return { duplicate: true, existing };
+      }
+      if (!/UNIQUE constraint failed: waitlist_signups.referral_code/i.test(message)) throw error;
+    }
+  }
+  throw new Error("Unable to allocate referral code");
+}
+
+async function duplicateSignupResponse(request, env, url, existing) {
+  const session = await verifyBetaAccessCookie(request, env);
+  if (session && session.scope === "member" && session.referralCode === existing.referral_code) {
+    return waitlistJson(
+      {
+        ok: true,
+        unlocked: true,
+        alreadyJoined: true,
+        referralCode: existing.referral_code,
+        favoriteStop: existing.favorite_stop ?? null,
+      },
+      200,
+      { "Set-Cookie": await issueBetaCookie({ scope: "member", referralCode: existing.referral_code }, env, url) },
+    );
+  }
+  return waitlistJson(
+    { ok: true, unlocked: true },
+    200,
+    { "Set-Cookie": await issueBetaCookie({ scope: "demo" }, env, url) },
+  );
+}
+
+async function handleWaitlistSignup(request, env, url) {
+  if (request.method !== "POST") return waitlistError(405, "Method not allowed", { Allow: "POST" });
+  const parsed = await parseJsonBody(request, WAITLIST_LIMITS.bodyBytes);
+  if (parsed.error) return parsed.error;
+  const email = normalizeEmail(parsed.value.email);
+  if (!isValidWaitlistEmail(email)) return waitlistError(400, "Enter a valid email address");
+
+  const db = waitlistDb(env);
+  const existing = await lookupSignupByEmail(db, email);
+  if (existing) return duplicateSignupResponse(request, env, url, existing);
+
+  const referredBy = await resolveReferredBy(db, parsed.value.ref || url.searchParams.get("ref"), email);
+  const inserted = await insertSignup(db, { email, referredBy });
+  if (inserted.duplicate) return duplicateSignupResponse(request, env, url, inserted.existing);
+
+  return waitlistJson(
+    {
+      ok: true,
+      unlocked: true,
+      alreadyJoined: false,
+      referralCode: inserted.referralCode,
+      favoriteStop: null,
+    },
+    200,
+    { "Set-Cookie": await issueBetaCookie({ scope: "member", referralCode: inserted.referralCode }, env, url) },
+  );
+}
+
+async function handleWaitlistPreference(request, env) {
+  if (request.method !== "POST" && request.method !== "PATCH") {
+    return waitlistError(405, "Method not allowed", { Allow: "POST, PATCH" });
+  }
+  const session = await verifyBetaAccessCookie(request, env);
+  if (!session) return waitlistError(401, "Waitlist unlock required");
+  if (session.scope !== "member" || !session.referralCode) return waitlistError(403, "Member session required");
+  const parsed = await parseJsonBody(request, WAITLIST_LIMITS.preferenceBodyBytes);
+  if (parsed.error) return parsed.error;
+  const favoriteStop = parsed.value.favoriteStop;
+  if (!FAVORITE_STOPS.includes(favoriteStop)) return waitlistError(400, "favoriteStop is invalid");
+
+  const db = waitlistDb(env);
+  const existing = await lookupSignupByCode(db, session.referralCode);
+  if (!existing) return waitlistError(401, "Waitlist unlock required");
+  const updatedAt = new Date().toISOString();
+  await db
+    .prepare("UPDATE waitlist_signups SET favorite_stop = ?, updated_at = ? WHERE referral_code = ?")
+    .bind(favoriteStop, updatedAt, session.referralCode)
+    .run();
+  return waitlistJson({ ok: true, favoriteStop, referralCode: session.referralCode }, 200);
+}
+
+async function handleWaitlistStatus(request, env) {
+  if (request.method !== "GET") return waitlistError(405, "Method not allowed", { Allow: "GET" });
+  const session = await verifyBetaAccessCookie(request, env);
+  if (!session) return waitlistJson({ unlocked: false }, 200);
+  if (session.scope !== "member" || !session.referralCode) {
+    return waitlistJson({ unlocked: true }, 200);
+  }
+  const db = waitlistDb(env);
+  const existing = await lookupSignupByCode(db, session.referralCode);
+  return waitlistJson(
+    {
+      unlocked: true,
+      referralCode: session.referralCode,
+      favoriteStop: existing ? existing.favorite_stop ?? null : null,
+    },
+    200,
+  );
+}
+
+async function handleWaitlistApi(request, env, url) {
+  const configError = waitlistConfigError(env);
+  if (configError) return configError;
+  const kind = url.pathname === "/api/waitlist/status" ? "status" : "post";
+  const retryAfter = checkWaitlistRateLimit(clientIp(request), kind);
+  if (retryAfter) {
+    return waitlistError(429, "Too many requests", { "Retry-After": String(retryAfter) });
+  }
+  if ([...url.searchParams.keys()].length > 0 && url.pathname !== "/api/waitlist") {
+    return waitlistError(400, "Unsupported query parameter");
+  }
+  if (url.pathname === "/api/waitlist") {
+    if ([...url.searchParams.keys()].some((key) => key !== "ref")) {
+      return waitlistError(400, "Unsupported query parameter");
+    }
+    return handleWaitlistSignup(request, env, url);
+  }
+  if (url.pathname === "/api/waitlist/preference") return handleWaitlistPreference(request, env);
+  if (url.pathname === "/api/waitlist/status") return handleWaitlistStatus(request, env);
+  return waitlistError(404, "Not found");
+}
+
+function waitlistRedirect(url) {
+  const target = new URL("/waitlist", url.origin);
+  const ref = url.searchParams.get("ref");
+  if (ref) target.searchParams.set("ref", ref);
+  const headers = new Headers({ Location: `${target.pathname}${target.search}` });
+  applySecurityHeaders(headers);
+  headers.set("Cache-Control", "no-store");
+  return new Response(null, { status: 302, headers });
+}
+
+function isPublicSpaPath(pathname) {
+  return pathname === "/waitlist" || pathname === "/waitlist/" || pathname === "/privacy" || pathname === "/privacy/";
+}
+
+function isStaticAssetPath(pathname) {
+  if (pathname.startsWith("/assets/")) return true;
+  if (pathname === "/index.html") return false;
+  return pathname.includes(".");
+}
+
+function isSpaPath(pathname) {
+  if (pathname === "/index.html") return true;
+  if (isPublicSpaPath(pathname)) return true;
+  return !isStaticAssetPath(pathname) && !pathname.startsWith("/api/");
+}
+
+async function serveSpaIndex(request, env) {
+  const indexUrl = new URL("/index.html", request.url);
+  const asset = await env.ASSETS.fetch(new Request(indexUrl, { method: "GET", headers: request.headers }));
+  if (asset.ok) return withAssetHeaders(asset);
+  return withAssetHeaders(await env.ASSETS.fetch(request));
+}
+
+async function handlePageRequest(request, env, url) {
+  if (!env || !env.ASSETS || typeof env.ASSETS.fetch !== "function") {
+    return jsonError(500, "Static assets unavailable");
+  }
+
+  if (isPublicSpaPath(url.pathname) && (request.method === "GET" || request.method === "HEAD")) {
+    return serveSpaIndex(request, env);
+  }
+
+  if (isSpaPath(url.pathname) && (request.method === "GET" || request.method === "HEAD")) {
+    const session = await verifyBetaAccessCookie(request, env);
+    if (!session) return waitlistRedirect(url);
+    return serveSpaIndex(request, env);
+  }
+
+  return withAssetHeaders(await env.ASSETS.fetch(request));
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (url.pathname === "/api/waitlist" || url.pathname.startsWith("/api/waitlist/")) {
+      try {
+        return await handleWaitlistApi(request, env, url);
+      } catch {
+        return waitlistError(500, "Waitlist unavailable");
+      }
+    }
+
     if (url.pathname.startsWith("/api/")) {
       const retryAfter = checkRateLimit(clientIp(request), request.method);
       if (retryAfter) {
@@ -736,9 +1249,6 @@ export default {
       }
     }
 
-    if (!env || !env.ASSETS || typeof env.ASSETS.fetch !== "function") {
-      return jsonError(500, "Static assets unavailable");
-    }
-    return withAssetHeaders(await env.ASSETS.fetch(request));
+    return handlePageRequest(request, env, url);
   },
 };

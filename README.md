@@ -6,7 +6,7 @@ Haloway is a mobile-first turn-by-turn navigation web app. Plan a multi-stop dri
 
 ## Live Demo
 
-Try the Phase 1 app at **[https://haloway-d6u.pages.dev](https://haloway-d6u.pages.dev)**.
+Join the waitlist at **[https://haloway-d6u.pages.dev/waitlist](https://haloway-d6u.pages.dev/waitlist)** to unlock the Phase 1 web demo. Direct `/` links redirect to the waitlist until the `haloway_beta_access` cookie is set.
 
 ## Key Features
 
@@ -68,6 +68,9 @@ The browser talks only to same-origin `/api/*` routes. Locally, Vite’s dev and
 - `/api/nominatim`
 - `/api/overpass`
 - `/api/approx-location`
+- `/api/waitlist`
+- `/api/waitlist/preference`
+- `/api/waitlist/status`
 
 Routing, geocoding, and POI lookup sit behind swappable interfaces in `src/providers/types.ts`:
 
@@ -117,6 +120,23 @@ npm run preview
 3. Confirm `dist/_worker.js` and `dist/_headers` are present so Pages advanced mode can serve `/api/*` with security headers.
 
 The live Phase 1 deployment is [https://haloway-d6u.pages.dev](https://haloway-d6u.pages.dev).
+
+### Waitlist D1 binding
+
+The Web Beta is gated behind `/waitlist`. Production waitlist storage uses Cloudflare D1:
+
+| Binding / secret | Required | Purpose |
+| --- | --- | --- |
+| `WAITLIST_DB` | Yes | D1 database binding for `waitlist_signups` |
+| `WAITLIST_COOKIE_SECRET` | Yes | HMAC-SHA256 secret for the `haloway_beta_access` cookie |
+
+1. Create the database: `npx wrangler d1 create haloway-waitlist`
+2. Apply `migrations/0001_waitlist.sql`
+3. In the Pages project, add a D1 binding named **`WAITLIST_DB`**
+4. Set **`WAITLIST_COOKIE_SECRET`** (Pages → Settings → Variables and Secrets)
+5. Redeploy `dist/` so `_worker.js` can read the binding
+
+Production fails closed with `503` if `WAITLIST_DB` or `WAITLIST_COOKIE_SECRET` is missing. Local `npm run dev` and `npm run preview` use an in-memory waitlist store and a local cookie secret, so the signup flow works without D1.
 
 ## Roadmap
 
